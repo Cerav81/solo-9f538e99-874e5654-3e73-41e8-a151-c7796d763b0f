@@ -9,18 +9,25 @@
 - 会话过期即关闭其上游端口，且端口进入冷却期不再分配，
   所以旧会话迟到的回包不可能落到同 IP:端口重建的新会话里；
 - 报文与回包原样透传，不做任何修改；
-- 当前目标保存在 SQLite，重启后保留；会话全在内存，重启即清空；
+- 可选分片模式：代理与接收器之间的链路只容许 512 字节的 UDP 负载时，
+  终端仍用单个数据报收发 1 字节 ~ 16 KiB 报文；代理把报文切片（每片含分片头
+  共 ≤ 512 字节）发往接收器，接收器拼齐原文才按原规则回显，回包同样分片，
+  代理只把拼好的回包交给原会话；关闭分片模式即恢复原有透传（协议见 fragproto.py）；
+- 当前目标与分片模式保存在 SQLite，重启后保留；会话全在内存，重启即清空；
 - 切换目标时先落库再生效，保存失败则保留原目标；
-- Flask 网页可切换目标、发送试传报文、查看会话与报文日志（实际去向/回包）。
+- Flask 网页可切换目标与分片模式、发送试传报文（含 >512 字节报文，显示回包
+  字节数与原文是否一致）、查看会话与报文日志（实际去向/回包）。
 """
 
 import asyncio
 import os
+import random
 import socket
 import sqlite3
 import threading
 import time
 
+import fragproto
 from flask import Flask, flash, jsonify, redirect, render_template, request, url_for
 
 # ---------------- 配置 ----------------
@@ -38,6 +45,13 @@ UPSTREAM_PORT_MAX = int(os.environ.get("UPSTREAM_PORT_MAX", "29999"))
 # 保证旧会话迟到的回包不会被复用同端口的新会话收到。应大于接收器最大回包延迟。
 UPSTREAM_PORT_COOLDOWN = float(os.environ.get("UPSTREAM_PORT_COOLDOWN", "30"))
 LOG_KEEP = int(os.environ.get("LOG_KEEP", "1000"))
+
+# ---- 分片模式（代理与接收器之间每个 UDP 负载含分片头最多 512 字节）----
+# 初始状态（网页可切换并落库保留）；接收器始终能识别分片，故开关只需改代理。
+FRAGMENTATION_DEFAULT = os.environ.get("FRAGMENTATION", "off").strip().lower() in (
+    "1", "true", "on", "yes")
+REASSEMBLY_CACHE_MAX = int(os.environ.get("REASSEMBLY_CACHE_MAX", str(fragproto.CACHE_BUDGET)))
+REASSEMBLY_TIMEOUT = float(os.environ.get("REASSEMBLY_TIMEOUT", str(fragproto.REASSEMBLY_TIMEOUT)))
 
 RECEIVERS = {
     "A": (
@@ -106,6 +120,16 @@ class Store:
                 "INSERT OR REPLACE INTO settings(key,value) VALUES('target',?)", (self._target,)
             )
             self._conn.commit()
+        row = self._conn.execute("SELECT value FROM settings WHERE key='frag_mode'").fetchone()
+        if row is not None:
+            self._frag_mode = row[0] == "1"
+        else:
+            self._frag_mode = FRAGMENTATION_DEFAULT
+            self._conn.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('frag_mode',?)",
+                ("1" if self._frag_mode else "0",),
+            )
+            self._conn.commit()
         self._inserts = 0
 
     def get_target(self):
@@ -122,6 +146,20 @@ class Store:
             )
             self._conn.commit()
             self._target = target
+
+    def get_frag_mode(self):
+        with self._lock:
+            return self._frag_mode
+
+    def set_frag_mode(self, enabled):
+        """先持久化，成功后才生效；失败则抛异常并保持原状态。"""
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('frag_mode',?)",
+                ("1" if enabled else "0",),
+            )
+            self._conn.commit()
+            self._frag_mode = bool(enabled)
 
     def log(self, direction, client="", session_id=0, receiver="", payload="", note=""):
         try:
@@ -266,6 +304,9 @@ class ProxyState:
         self.lock = threading.RLock()
         self.next_session_id = 1
         self.ports = PortAllocator(UPSTREAM_PORT_MIN, UPSTREAM_PORT_MAX, UPSTREAM_PORT_COOLDOWN)
+        # 分片重组缓存（仅事件循环线程访问）：拼好的回包才交给原会话
+        self.reasm = fragproto.Reassembler(budget=REASSEMBLY_CACHE_MAX,
+                                           timeout=REASSEMBLY_TIMEOUT)
 
     async def start(self):
         transport, _ = await self.loop.create_datagram_endpoint(
@@ -276,6 +317,9 @@ class ProxyState:
         self.loop.create_task(self._sweeper())
         print(f"[proxy] 客户端 UDP 监听 {UDP_LISTEN_HOST}:{UDP_LISTEN_PORT}", flush=True)
         print(f"[proxy] 空闲会话超时 {SESSION_IDLE_TIMEOUT}s，当前目标 {self.store.get_target()}",
+              flush=True)
+        print(f"[proxy] 分片模式初始 {'开' if self.store.get_frag_mode() else '关'}，"
+              f"重组缓存上限 {REASSEMBLY_CACHE_MAX}B，重组超时 {REASSEMBLY_TIMEOUT:g}s",
               flush=True)
 
     # ---- 客户端方向 ----
@@ -347,10 +391,31 @@ class ProxyState:
             self.close_session(sess, f"open-failed: {exc}")
 
     def _forward(self, sess, data):
+        frag_on = self.store.get_frag_mode()
         with self.lock:
             if sess.closed or sess.transport is None:
                 return
             sess.last_activity = time.monotonic()
+        if frag_on and data:
+            # 分片模式：链路上每个数据报含分片头最多 512 字节
+            if len(data) > fragproto.MAX_MESSAGE:
+                self.store.log("drop", client=fmt_addr(sess.client_addr), session_id=sess.id,
+                               receiver=sess.receiver_name, payload=preview(data),
+                               note=f"报文 {len(data)} 字节超过 16 KiB 上限，分片模式无法传输，已丢弃")
+                return
+            msg_id = random.getrandbits(64)
+            try:
+                for frag in fragproto.make_fragments(msg_id, data):
+                    sess.transport.sendto(frag)  # 已 connect，发往该会话的接收器
+            except Exception as exc:
+                self.store.log("event", client=fmt_addr(sess.client_addr), session_id=sess.id,
+                               note=f"分片转发失败: {exc}")
+                return
+            self.store.log("c2r", client=fmt_addr(sess.client_addr), session_id=sess.id,
+                           receiver=sess.receiver_name, payload=preview(data),
+                           note=f"分片模式：{fragproto.fragment_count(len(data))} 片，"
+                                f"报文 {msg_id:016X}")
+            return
         try:
             sess.transport.sendto(data)  # 已 connect，原样发往该会话的接收器
         except Exception as exc:
@@ -363,6 +428,7 @@ class ProxyState:
     # ---- 接收器方向 ----
     def on_upstream_datagram(self, sess, data):
         now = time.monotonic()
+        parsed = fragproto.parse_fragment(data)
         with self.lock:
             if sess.closed or self.sessions.get(sess.client_addr) is not sess:
                 self.store.log("drop", client=fmt_addr(sess.client_addr), session_id=sess.id,
@@ -376,9 +442,29 @@ class ProxyState:
                                note="回包到达时会话已过期，已丢弃")
                 return
             sess.last_activity = now
-        self.client_transport.sendto(data, sess.client_addr)  # 原样送回该客户端
-        self.store.log("r2c", client=fmt_addr(sess.client_addr), session_id=sess.id,
-                       receiver=sess.receiver_name, payload=preview(data))
+        if parsed is None:
+            self.client_transport.sendto(data, sess.client_addr)  # 原样送回该客户端
+            self.store.log("r2c", client=fmt_addr(sess.client_addr), session_id=sess.id,
+                           receiver=sess.receiver_name, payload=preview(data))
+            return
+        # 分片回包：按会话分别拼接，拼齐后才交给原会话
+        msg_id, total, offset, payload = parsed
+        status, assembled = self.reasm.feed((sess.id, msg_id), total, offset, payload)
+        if status == "complete":
+            self.client_transport.sendto(assembled, sess.client_addr)
+            self.store.log("r2c", client=fmt_addr(sess.client_addr), session_id=sess.id,
+                           receiver=sess.receiver_name, payload=preview(assembled),
+                           note=f"分片重组完成（{len(assembled)} 字节），已送回原会话")
+        elif status == "cache_full":
+            self.store.log("drop", client=fmt_addr(sess.client_addr), session_id=sess.id,
+                           receiver=sess.receiver_name,
+                           note=f"重组缓存已满（{REASSEMBLY_CACHE_MAX} 字节上限），"
+                                f"丢弃报文 {msg_id:016X}")
+        elif status == "conflict":
+            self.store.log("drop", client=fmt_addr(sess.client_addr), session_id=sess.id,
+                           receiver=sess.receiver_name,
+                           note=f"分片头与缓存不一致，忽略该片（报文 {msg_id:016X}）")
+        # pending / ignored：等齐或忽略，不记日志
 
     # ---- 会话生命周期 ----
     def _close_session(self, sess, reason):
@@ -395,6 +481,9 @@ class ProxyState:
             transport.close()  # 迟到的回包到此端口将被系统丢弃
         if port is not None:
             self.ports.release(port)  # 进入冷却期，冷却内不再分配
+        # 撤掉该会话未拼完的回包分片，释放重组缓存
+        for key in [k for k in self.reasm.pending if k[0] == sess.id]:
+            self.reasm.drop_key(key)
         self.store.log("event", client=fmt_addr(sess.client_addr), session_id=sess.id,
                        receiver=sess.receiver_name, note=f"会话关闭（{reason}）")
 
@@ -411,6 +500,17 @@ class ProxyState:
                            if not s.closed and now - s.last_activity > SESSION_IDLE_TIMEOUT]
                 for sess in expired:
                     self._close_session(sess, "idle-timeout")
+            # 首片到达满 REASSEMBLY_TIMEOUT 秒仍缺片的报文：丢弃并记录
+            for key in self.reasm.sweep():
+                sid, msg_id = key
+                with self.lock:
+                    sess = next((s for s in self.sessions.values() if s.id == sid), None)
+                self.store.log("drop",
+                               client=fmt_addr(sess.client_addr) if sess else "",
+                               session_id=sid,
+                               receiver=sess.receiver_name if sess else "",
+                               note=f"首片到达满 {REASSEMBLY_TIMEOUT:g} 秒仍缺片，"
+                                    f"丢弃报文 {msg_id:016X}")
 
     def snapshot_sessions(self):
         now = time.monotonic()
@@ -427,6 +527,10 @@ class ProxyState:
                 }
                 for s in sorted(self.sessions.values(), key=lambda x: x.id)
             ]
+
+    def reasm_stats(self):
+        return {"pending": len(self.reasm.pending), "used": self.reasm.used,
+                "budget": self.reasm.budget}
 
 
 # ---------------- Flask 网页 ----------------
@@ -463,6 +567,9 @@ def index():
         receivers={k: f"{h}:{p}" for k, (h, p) in RECEIVERS.items()},
         idle_timeout=SESSION_IDLE_TIMEOUT,
         udp_listen_port=UDP_LISTEN_PORT,
+        fragmentation=store.get_frag_mode(),
+        reasm=state.reasm_stats(),
+        max_message=fragproto.MAX_MESSAGE,
         last_test=lt,
     )
 
@@ -475,6 +582,9 @@ def api_state():
         "target": store.get_target(),
         "receivers": {k: f"{h}:{p}" for k, (h, p) in RECEIVERS.items()},
         "idle_timeout": SESSION_IDLE_TIMEOUT,
+        "fragmentation": store.get_frag_mode(),
+        "reasm": state.reasm_stats(),
+        "max_message": fragproto.MAX_MESSAGE,
         "sessions": state.snapshot_sessions(),
         "messages": [_format_message(m) for m in store.recent_messages(100)],
         "last_test": lt,
@@ -493,6 +603,25 @@ def switch():
     return redirect(url_for("index"))
 
 
+@app.post("/fragmentation")
+def fragmentation():
+    mode = request.form.get("mode", "")
+    try:
+        if mode not in ("on", "off"):
+            raise ValueError(f"未知模式: {mode!r}")
+        store.set_frag_mode(mode == "on")
+        store.log("event", note=f"网页{'开启' if mode == 'on' else '关闭'}分片模式")
+        if mode == "on":
+            flash("已开启分片模式：代理与接收器之间每个 UDP 负载（含分片头）最多 512 字节，"
+                  "终端仍用单个数据报收发 1 字节 ~ 16 KiB 报文。", "ok")
+        else:
+            flash("已关闭分片模式，恢复原有透传。", "ok")
+    except Exception as exc:
+        flash(f"分片模式保存失败，保持原状态（当前 "
+              f"{'开' if store.get_frag_mode() else '关'}）。原因：{exc}", "error")
+    return redirect(url_for("index"))
+
+
 @app.post("/test")
 def test():
     global _last_test
@@ -508,7 +637,7 @@ def test():
 
 
 def run_test(payload, delay_s, client_port_s, wait_s):
-    """从网页后端经代理发一条试传报文并等待回包。"""
+    """从网页后端经代理发一条试传报文并等待回包（实际 UDP 收发）。"""
     try:
         wait = min(max(float(wait_s), 0.5), 60.0)
     except ValueError:
@@ -521,8 +650,17 @@ def run_test(payload, delay_s, client_port_s, wait_s):
     except ValueError:
         pass
     data = wire.encode()
-    result = {"time": fmt_ts(time.time()), "payload": wire, "ok": False,
-              "reply": "", "error": "", "rtt": None, "client": "", "receiver": None}
+    result = {"time": fmt_ts(time.time()), "payload": preview(data), "ok": False,
+              "reply": "", "error": "", "rtt": None, "client": "", "receiver": None,
+              "sent_bytes": len(data), "reply_bytes": None, "match": None,
+              "frag": store.get_frag_mode()}
+    if not data:
+        result["error"] = "报文不能为空（支持 1 字节 ~ 16 KiB）"
+        return result
+    if len(data) > fragproto.MAX_MESSAGE:
+        result["error"] = (f"报文共 {len(data)} 字节，超过 16 KiB"
+                           f"（{fragproto.MAX_MESSAGE} 字节）上限，未发送")
+        return result
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -538,6 +676,8 @@ def run_test(payload, delay_s, client_port_s, wait_s):
             result["ok"] = True
             result["rtt"] = round(time.monotonic() - t0, 3)
             result["reply"] = preview(reply)
+            result["reply_bytes"] = len(reply)
+            result["match"] = reply == data
         except socket.timeout:
             result["error"] = f"等待回包超时（{wait}s）"
     except Exception as exc:

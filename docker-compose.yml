@@ -28,7 +28,10 @@ services:
       RECEIVER_A_PORT: "9001"
       RECEIVER_B_HOST: receiver-b
       RECEIVER_B_PORT: "9001"
-      DB_PATH: /data/proxy.db            # 目标接收器持久化（重启保留）
+      DB_PATH: /data/proxy.db            # 目标接收器与分片模式持久化（重启保留）
+      FRAGMENTATION: "off"               # 分片模式初始状态 on/off（网页可切换，落库保留）
+      # REASSEMBLY_CACHE_MAX: "1048576"  # 每进程重组缓存上限（字节，默认 1 MiB）
+      # REASSEMBLY_TIMEOUT: "2"          # 首片后重组超时（秒）
       # UPSTREAM_PORT_COOLDOWN: "30"     # 上游端口冷却，须大于最大回包延迟
     ports:
       - "9000:9000/udp"                  # 遥测终端发往这里

@@ -17,7 +17,8 @@
   section { border: 1px solid #8885; border-radius: 8px; padding: 12px 16px; margin: 14px 0; }
   button { padding: 6px 14px; border-radius: 6px; border: 1px solid #8888; cursor: pointer; }
   button:disabled { opacity: .4; cursor: default; }
-  input { padding: 5px 8px; border-radius: 6px; border: 1px solid #8888; }
+  input, textarea { padding: 5px 8px; border-radius: 6px; border: 1px solid #8888; }
+  textarea { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   .flash { padding: 8px 12px; border-radius: 6px; margin: 8px 0; }
   .flash.ok { background: #2e7d3233; border: 1px solid #2e7d32; }
   .flash.error { background: #c6282833; border: 1px solid #c62828; }
@@ -42,6 +43,10 @@
   <div class="card"><div class="label">接收器 B</div><div class="big" style="font-size:1rem">{{ receivers["B"] }}</div></div>
   <div class="card"><div class="label">会话空闲超时</div><div class="big" style="font-size:1rem">{{ idle_timeout }} s</div></div>
   <div class="card"><div class="label">终端发送地址（UDP）</div><div class="big" style="font-size:1rem">本机 :{{ udp_listen_port }}</div></div>
+  <div class="card"><div class="label">分片模式（链路 ≤512B/报）</div>
+    <div class="big" id="frag">{{ "开" if fragmentation else "关" }}</div></div>
+  <div class="card"><div class="label">重组缓存（待拼报文）</div>
+    <div class="big" style="font-size:1rem" id="reasm">{{ reasm.used }} / {{ reasm.budget }} 字节（{{ reasm.pending }} 条）</div></div>
 </div>
 
 {% with messages = get_flashed_messages(with_categories=true) %}
@@ -58,24 +63,46 @@
 </section>
 
 <section>
+  <h2>分片模式</h2>
+  <form method="post" action="{{ url_for('fragmentation') }}">
+    <button type="submit" name="mode" value="on" {% if fragmentation %}disabled{% endif %}>开启分片</button>
+    <button type="submit" name="mode" value="off" {% if not fragmentation %}disabled{% endif %}>关闭分片</button>
+  </form>
+  <p class="hint">代理与接收器之间的链路只容许 512 字节的 UDP 负载。开启后：终端仍用单个数据报
+  收发 1 字节 ~ 16 KiB 报文，代理把报文切片（每片含分片头共 ≤ 512 字节）发往接收器；
+  接收器拼齐原文才按原规则回显，回包同样分片，代理拼齐后才交给原会话。分片可乱序到达，
+  重复片只计一次；首片到达满 2 秒仍缺片、或重组缓存（每进程 1 MiB）放不下时丢弃本条报文；
+  拼齐或丢弃后 2 秒内忽略同一报文后续到达的片。关闭后恢复原有透传。切换 A/B 仍只影响新会话。</p>
+</section>
+
+<section>
   <h2>发送试传报文</h2>
   <form method="post" action="{{ url_for('test') }}">
     <div class="row">
-      <label>报文 <input name="payload" value="PING" size="24"></label>
+      <label style="flex:1">报文（1 字节 ~ 16 KiB，当前 <span id="plen">4</span> 字节）<br>
+        <textarea name="payload" id="payload" rows="3" style="width:100%">PING</textarea></label>
+    </div>
+    <div class="row">
       <label>回包延迟(秒) <input name="delay" type="number" min="0" step="0.5" value="0" style="width:70px"></label>
       <label>等待超时(秒) <input name="wait" type="number" min="1" max="60" value="10" style="width:70px"></label>
       <label>固定客户端端口 <input name="client_port" type="number" min="1" max="65535" placeholder="留空=随机" style="width:110px"></label>
       <button type="submit">发送</button>
     </div>
-    <p class="hint">不填端口时每次试传都用新端口（总是新会话）。填同一端口可观察：空闲 {{ idle_timeout }} 秒内复用旧会话（仍走旧接收器）；超时后同端口重建会话，也收不到旧会话迟到的回包。</p>
+    <p class="hint">可输入超过 512 字节的报文做实际 UDP 试传（需开启分片模式，链路上每个数据报仍 ≤ 512 字节），
+    结果显示回包字节数和原文是否一致。不填端口时每次试传都用新端口（总是新会话）；
+    填同一端口可观察：空闲 {{ idle_timeout }} 秒内复用旧会话（仍走旧接收器）；超时后同端口重建会话，
+    也收不到旧会话迟到的回包。</p>
   </form>
   {% if last_test %}
   <div class="card" style="margin-top:10px">
-    <div class="label">最近一次试传（{{ last_test.time }}）</div>
-    <div>客户端 <code>{{ last_test.client }}</code> → 实际去向接收器
-      <b>{{ last_test.receiver or "?" }}</b>，报文 <code>{{ last_test.payload }}</code></div>
+    <div class="label">最近一次试传（{{ last_test.time }}，分片模式：{{ "开" if last_test.frag else "关" }}）</div>
+    <div>客户端 <code>{{ last_test.client or "—" }}</code> → 实际去向接收器
+      <b>{{ last_test.receiver or "?" }}</b>，发送 <b>{{ last_test.sent_bytes }}</b> 字节，
+      报文预览 <code>{{ last_test.payload }}</code></div>
     {% if last_test.ok %}
-      <div class="result-ok">收到回包：<code>{{ last_test.reply }}</code>（RTT {{ last_test.rtt }}s）</div>
+      <div class="result-ok">收到回包 <b>{{ last_test.reply_bytes }}</b> 字节，
+        {% if last_test.match %}与原文一致 ✓{% else %}<span class="result-err">与原文不一致 ✗</span>{% endif %}
+        （RTT {{ last_test.rtt }}s），回包预览 <code>{{ last_test.reply }}</code></div>
     {% else %}
       <div class="result-err">{{ last_test.error }}</div>
     {% endif %}
@@ -105,6 +132,9 @@ async function refresh() {
   try {
     const s = await (await fetch('/api/state')).json();
     document.getElementById('target').textContent = s.target;
+    document.getElementById('frag').textContent = s.fragmentation ? '开' : '关';
+    document.getElementById('reasm').textContent =
+      `${s.reasm.used} / ${s.reasm.budget} 字节（${s.reasm.pending} 条）`;
     const ss = s.sessions.map(x =>
       `<tr><td>${x.id}</td><td>${esc(x.client)}</td><td><b>${esc(x.receiver)}</b></td>` +
       `<td>${x.upstream_port ?? ''}</td><td>${esc(x.state)}</td><td>${x.idle}</td><td>${x.age}</td></tr>`);
@@ -119,6 +149,12 @@ async function refresh() {
 }
 refresh();
 setInterval(refresh, 2000);
+
+const pl = document.getElementById('payload');
+const plen = document.getElementById('plen');
+function updLen() { plen.textContent = new TextEncoder().encode(pl.value).length; }
+pl.addEventListener('input', updLen);
+updLen();
 </script>
 </body>
 </html>
